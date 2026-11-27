@@ -1,0 +1,122 @@
+#!/bin/bash
+# Start the Management Utility
+/usr/local/sbin/emhttp
+
+# rc.local hands this script a minimal PATH (/bin:/sbin:/usr/bin:/usr/sbin) that
+# omits /usr/local/sbin and /usr/local/bin, where many of Unraid's own helpers
+# live (sdspin, update_cron, plugin scripts). Everything started from here
+# inherits that PATH, and the failures are silent: autofan spent an hour reading
+# every drive as spun-down because `sdspin` exited 127, and parked the fans at
+# OFF while the array cooked. Set it once, up front, for every block below.
+# (Deliberately after emhttp, so the management daemon keeps its stock env.)
+export PATH=/usr/local/sbin:/usr/local/bin:/sbin:/usr/sbin:/bin:/usr/bin
+
+# Ensure the music cron fragments exist and are installed.
+# Schedules are deliberately staggered: music-lidarr-sync.sh and
+# music-health-check.sh both yield to a running music-pipeline.sh, so sharing a
+# minute with the hourly pipeline would make them silently skip every run.
+CRON_DIR="/boot/config/plugins/dynamix"
+while IFS='|' read -r cron_name cron_sched cron_desc; do
+    [ -n "$cron_name" ] || continue
+    cron_src="$CRON_DIR/$cron_name.cron"
+    [ -f "$cron_src" ] && continue
+    mkdir -p "$CRON_DIR"
+    printf '# %s\n%s /mnt/user/appdata/scripts/%s.sh >/dev/null 2>&1\n' \
+        "$cron_desc" "$cron_sched" "$cron_name" > "$cron_src"
+done <<'EOF'
+music-pipeline|0 * * * *|Music processing pipeline — hourly
+music-lidarr-sync|10 4 * * *|Lidarr ↔ beets reconciliation — daily at 04:10
+music-health-check|30 4 * * 0|Music library health check — weekly, Sunday 04:30 (after daily sync)
+EOF
+/usr/local/sbin/update_cron
+
+# Persist Claude Code config across reboots.
+# /root/ is tmpfs on Unraid — wiped on every reboot. The actual config and
+# binary live on persistent appdata; we just symlink them in here at boot.
+# Layout on appdata:
+#   dot-local/   -> /root/.local   (binary: bin/claude -> share/claude/versions/*)
+#   dot-claude/  -> /root/.claude  (settings, credentials, history, .claude.json)
+# Backgrounded and waits with NO timeout: the array can take several minutes to
+# mount (a 60s limit silently gave up and Claude ended up "uninstalled").
+(
+    CLAUDE_HOME="/mnt/user/appdata/claude-home"
+    until mountpoint -q /mnt/user && [ -d "$CLAUDE_HOME/dot-claude" ]; do
+        sleep 5
+    done
+    link_in() {  # link_in <target> <link>; moves any real file/dir aside first
+        [ -e "$1" ] || return
+        [ -L "$2" ] && [ "$(readlink "$2")" = "$1" ] && return
+        [ -e "$2" ] || [ -L "$2" ] && mv "$2" "$2.pre-link-$(date +%s)"
+        ln -s "$1" "$2"
+    }
+    link_in "$CLAUDE_HOME/dot-claude"   /root/.claude
+    link_in "$CLAUDE_HOME/dot-local"    /root/.local
+    link_in /root/.claude/.claude.json  /root/.claude.json
+    logger -t claude-persist "Claude Code home linked from $CLAUDE_HOME"
+) &
+
+# Login shells: put `claude` on PATH, and point Claude at the persisted config
+# dir so it writes .claude.json there directly (an atomic rewrite of the
+# /root/.claude.json symlink would otherwise land back on tmpfs).
+cat > /etc/profile.d/claude-path.sh <<'EOF'
+export PATH="$HOME/.local/bin:$PATH"
+export CLAUDE_CONFIG_DIR="$HOME/.claude"
+EOF
+chmod +x /etc/profile.d/claude-path.sh
+
+# Custom fan labels for the nct6779 controller (durable across reboots).
+# The Dynamix System Temp plugin only manages /etc/sensors.d/sensors.conf and
+# rewrites it on every save, so custom fan names live in a separate file it
+# never touches. libsensors merges all /etc/sensors.d/*.conf files.
+if [ -f /boot/config/sensors-fan-labels.conf ]; then
+    cp /boot/config/sensors-fan-labels.conf /etc/sensors.d/zz-fan-labels.conf
+    sensors -s >/dev/null 2>&1
+fi
+
+# Pin the LSI HBA fan (nct6779 pwm1) to a constant speed, decoupled from the
+# BIOS CPU-temp curve. The HBA card needs steady airflow and exposes no OS temp
+# sensor, so it must not slow down when the CPU is idle. PWM 120 ≈ 2450 RPM.
+# Backgrounded with a poll: the nct6775 driver is loaded by the System Temp
+# plugin, which may come up after this script runs.
+(
+    for _ in $(seq 1 60); do
+        HBA_PWM=$(echo /sys/devices/platform/nct6775.656/hwmon/hwmon*/pwm1)
+        [ -e "$HBA_PWM" ] && break
+        sleep 2
+    done
+    if [ -e "$HBA_PWM" ]; then
+        echo 1   > "${HBA_PWM}_enable"
+        echo 120 > "$HBA_PWM"
+    fi
+) &
+
+# Start the Dynamix autofan daemons at boot.
+# The plugin's own boot gate only checks fan-slot #1's service flag, which is
+# disabled here (that fan is the HBA pin above), so it never starts the other
+# enabled fans (pwm3/4/5). Trigger rc.autofan explicitly; it honours each
+# config's own service="1" flag. Backgrounded with a poll for the nct6779 sysfs.
+(
+    for _ in $(seq 1 60); do
+        [ -e "$(echo /sys/devices/platform/nct6775.656/hwmon/hwmon*/pwm3)" ] && break
+        sleep 2
+    done
+    /usr/local/emhttp/plugins/dynamix.system.autofan/scripts/rc.autofan start >/dev/null 2>&1
+) &
+
+# sysstat: keep `sar` history on the SSD pool (/var/log is RAM and wiped on boot).
+rmdir /var/log/sa 2>/dev/null; ln -sfn /mnt/docker/system/sa /var/log/sa
+# sysstat: write a LINUX RESTART marker once the docker pool is mounted, so sar
+# doesn't compute deltas across the counter reset. Backgrounded: go runs before array start.
+(
+    for _ in $(seq 1 300); do
+        [ -d /mnt/docker/system/sa ] && { /usr/lib64/sa/sadc -F -L -S DISK,POWER /mnt/docker/system/sa >/dev/null 2>&1; break; }
+        sleep 5
+    done
+) &
+
+# Arc A310 (09:00.0) runtime PM: let the idle card drop to D3. Sets
+# drm_kms_helper poll=N (connector polling would wake it every 10s; headless box)
+# and power/control=auto, and hides the card's hwmon from libsensors so the
+# dashboard doesn't keep waking it. gpustat/intel_gpu_top still wake it on view.
+# Run via bash: /boot is vfat fmask=0177 (no exec bit). Backgrounded: waits for i915.
+bash /boot/config/arc-runtime-pm.sh &

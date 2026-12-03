@@ -58,8 +58,10 @@ EOF
 # Login shells: put `claude` on PATH, and point Claude at the persisted config
 # dir so it writes .claude.json there directly (an atomic rewrite of the
 # /root/.claude.json symlink would otherwise land back on tmpfs).
+# ~/.local/bin goes LAST: it lives on the appdata share, so putting it first
+# would let anything that can write there shadow system tools for root.
 cat > /etc/profile.d/claude-path.sh <<'EOF'
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$PATH:$HOME/.local/bin"
 export CLAUDE_CONFIG_DIR="$HOME/.claude"
 EOF
 chmod +x /etc/profile.d/claude-path.sh
